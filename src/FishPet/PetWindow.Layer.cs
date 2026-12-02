@@ -72,6 +72,14 @@ internal sealed partial class PetWindow
             LogOrder("置顶被去掉了（别的程序或系统），已经重新置顶" + Above(handle));
             return;
         }
+        // 系统弹出层（隐藏图标面板、开始菜单……）或右键菜单开着、碰到她：她只管排在它下面，任务栏这时跑到她前面也随它
+        // （点面板里的图标，任务栏会抬到最前，连面板一起压在它下面；她要是再抬过任务栏，就把面板盖住了）。
+        // 任务栏遮挡开着时，和任务栏重叠的那截本来就裁掉了，看不出差别。
+        if (ShellPopupOver(handle) is { } popup)
+        {
+            if (IsAbove(handle, popup)) PutInPlace(handle);
+            return;
+        }
         if (TaskbarAbove(handle)) { PutInPlace(handle); return; } // 点一下任务栏，任务栏会跑到她前面
         if (!lookForCovers) return;
         var cover = CoveredBy(handle, taskbarCounts: true);
@@ -92,11 +100,66 @@ internal sealed partial class PetWindow
     }
 
     // 摆到该在的位置：置顶层最前面。
+    // 例外（用户 2026-12-03 要）：系统托盘的隐藏图标面板、开始菜单这些系统弹出层，和右键菜单，开着又碰到她时，
+    // 她排在它们正下方，不盖上去。以前点面板里的图标会让任务栏跑到她前面，她一抬就把还开着的面板也压住了。
     private void PutInPlace(nint handle)
     {
+        var after = ShellPopupOver(handle);
         ownRaise = true;
-        try { SetWindowPos(handle, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoOwnerZOrder); }
+        try { SetWindowPos(handle, after ?? HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoOwnerZOrder); }
         finally { ownRaise = false; }
+    }
+
+    // 置顶层里开着、又碰到她的系统弹出层（隐藏图标面板、开始菜单、通知中心这些系统外壳的窗口）和右键菜单里，排得最靠后的那个；没有就是 null。
+    // 任务栏本身不算：她照样站在任务栏前面。
+    private static nint? ShellPopupOver(nint handle)
+    {
+        if (!GetWindowRect(handle, out var mine)) return null;
+        uint self = (uint)Environment.ProcessId;
+        nint? lowest = null;
+        var window = GetTopWindow(0);
+        for (int step = 0; step < 500 && window != 0; step++, window = GetWindow(window, 2)) // GW_HWNDNEXT
+        {
+            if (!IsTopmost(window)) break; // 置顶层走完了
+            if (window == handle || !IsWindowVisible(window) || IsIconic(window) || IsTaskbar(window)) continue;
+            if (!GetWindowRect(window, out var other)) continue;
+            if (Math.Min(mine.Right, other.Right) <= Math.Max(mine.Left, other.Left) || Math.Min(mine.Bottom, other.Bottom) <= Math.Max(mine.Top, other.Top)) continue;
+            if (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) == 0 && cloaked != 0) continue; // DWMWA_CLOAKED
+            GetWindowThreadProcessId(window, out uint id);
+            if (id == self) continue;
+            if (IsMenu(window)) { lowest = window; continue; }
+            if (ProcessName(id) is { } name && ShellProcesses.Contains(name)) lowest = window;
+        }
+        return lowest;
+    }
+
+    // 每一拍都要看，进程名记下来，别每次都去查。
+    private static readonly Dictionary<uint, string> processNames = [];
+    private static string? ProcessName(uint id)
+    {
+        if (processNames.TryGetValue(id, out var known)) return known;
+        try
+        {
+            if (processNames.Count > 200) processNames.Clear();
+            return processNames[id] = Process.GetProcessById((int)id).ProcessName;
+        }
+        catch { return null; } // 程序刚好退了
+    }
+
+    // first 是不是排在 second 前面。
+    private static bool IsAbove(nint first, nint second)
+    {
+        var window = second;
+        for (int step = 0; step < 500 && (window = GetWindow(window, 3)) != 0; step++) // GW_HWNDPREV
+            if (window == first) return true;
+        return false;
+    }
+
+    private static bool IsMenu(nint window)
+    {
+        var name = new System.Text.StringBuilder(16);
+        GetClassName(window, name, name.Capacity);
+        return name.ToString() == "#32768";
     }
 
     // 第 1、2 道。
@@ -213,5 +276,6 @@ internal sealed partial class PetWindow
     private struct WindowPos { public nint Hwnd, After; public int X, Y, Cx, Cy; public uint Flags; }
     private delegate void WinEventProc(nint hook, uint type, nint hwnd, int idObject, int idChild, uint thread, uint time);
     [DllImport("user32.dll")] private static extern nint SetWinEventHook(uint min, uint max, nint module, WinEventProc proc, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")] private static extern nint GetTopWindow(nint parent);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint hwnd, System.Text.StringBuilder text, int count);
 }
